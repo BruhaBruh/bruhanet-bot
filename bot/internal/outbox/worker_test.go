@@ -894,3 +894,87 @@ func TestWorkerPhotoIDPreview(t *testing.T) {
 		t.Fatalf("calls: %+v", calls)
 	}
 }
+
+// Хук Dropped: вызывается, когда строка исчерпала попытки на 5xx/сети и удалена.
+func TestWorkerDroppedHookOnExhaustedRetries(t *testing.T) {
+	srv, q, w := setup(t)
+	srv.FailChat(7, 500, "Internal")
+	var mu sync.Mutex
+	var got []model.OutboxItem
+	w.Dropped = func(_ context.Context, it model.OutboxItem) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, it)
+	}
+	q.add(model.OutboxMessage{EventType: "reminder", ChatID: 7, Text: "hi"})
+	drain(t, w, q)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 || got[0].ChatID != 7 || got[0].EventType != "reminder" {
+		t.Fatalf("dropped = %+v", got)
+	}
+}
+
+// Хук не вызывается ни при успехе, ни при 403/400: получатель недоступен насовсем, повторять напоминание незачем.
+func TestWorkerDroppedHookNotCalledOnSuccessOrForbidden(t *testing.T) {
+	srv, q, w := setup(t)
+	srv.FailChat(7, 403, "Forbidden: bot was blocked by the user")
+	srv.FailChat(8, 400, "Bad Request: chat not found")
+	calls := 0
+	w.Dropped = func(context.Context, model.OutboxItem) { calls++ }
+	q.add(
+		model.OutboxMessage{EventType: "reminder", ChatID: 7, Text: "x"},
+		model.OutboxMessage{EventType: "reminder", ChatID: 8, Text: "x"},
+		model.OutboxMessage{EventType: "reminder", ChatID: 9, Text: "x"},
+	)
+	drain(t, w, q)
+	if calls != 0 {
+		t.Fatalf("hook calls = %d, want 0", calls)
+	}
+}
+
+func logHas(log string, parts ...string) bool {
+	for _, line := range strings.Split(log, "\n") {
+		ok := true
+		for _, p := range parts {
+			if !strings.Contains(line, p) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// Логи доставки: успех пишется, а rejected/dropped называют чат. Рассылка не засоряет лог.
+func TestWorkerLogsChatID(t *testing.T) {
+	srv, q, w := setup(t)
+	srv.FailChat(7, 403, "Forbidden: bot was blocked by the user")
+	srv.FailChat(8, 500, "Internal")
+	q.add(
+		model.OutboxMessage{EventType: "reminder", ChatID: 7, Text: "x"},
+		model.OutboxMessage{EventType: "reminder", ChatID: 8, Text: "x"},
+		model.OutboxMessage{EventType: "reminder", ChatID: 9, Text: "x"},
+		model.OutboxMessage{EventType: "broadcast", ChatID: 10, FromChatID: 1, MessageID: 2, Broadcast: "legacy"},
+	)
+	log := runFor(t, w, 500*time.Millisecond)
+	if q.len() != 0 {
+		t.Fatalf("queue not drained: %d, log: %s", q.len(), log)
+	}
+	for _, want := range [][]string{
+		{"outbox message rejected", "chat_id=7"},
+		{"outbox send failed", "chat_id=8"},
+		{"outbox message dropped", "chat_id=8"},
+		{"outbox message sent", "chat_id=9", "event_type=reminder"},
+	} {
+		if !logHas(log, want...) {
+			t.Errorf("no log line with %v\n%s", want, log)
+		}
+	}
+	if logHas(log, "outbox message sent", "chat_id=10") {
+		t.Errorf("broadcast must not be logged per message\n%s", log)
+	}
+}

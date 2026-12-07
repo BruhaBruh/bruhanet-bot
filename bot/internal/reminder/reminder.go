@@ -110,3 +110,28 @@ func (r *Reminder) remind(ctx context.Context, u api.UserItemInfo, id int64, kin
 	observability.RemindersSent.WithLabelValues(string(kind)).Inc()
 	stlog.Info(ctx, "reminder queued")
 }
+
+// Release снимает дедуп-ключи юзера: outbox не смог доставить напоминание (сбой сети, 5xx), и следующий проход Run
+// поставит его заново. Безопасно удалять все ключи юзера: за проход действует одно окно (Day или Week), а ключи
+// прошлых подписок уже не участвуют. Сбой Redis только логируется: напоминание в худшем случае не повторится.
+func (r *Reminder) Release(ctx context.Context, id int64) {
+	ctx = context.WithoutCancel(stlog.With(ctx, "telegram_id", id))
+	var keys []string
+	it := r.rdb.Scan(ctx, 0, fmt.Sprintf("notify:%d:*", id), 100).Iterator()
+	for it.Next(ctx) {
+		keys = append(keys, it.Val())
+	}
+	if err := it.Err(); err != nil {
+		stlog.Error(ctx, "failed to scan reminder keys", "error", err)
+		return
+	}
+	if len(keys) == 0 {
+		return
+	}
+	n, err := r.rdb.Del(ctx, keys...).Result()
+	if err != nil {
+		stlog.Error(ctx, "failed to release reminder keys", "error", err)
+		return
+	}
+	stlog.Info(ctx, "reminder released for retry", "keys", n)
+}

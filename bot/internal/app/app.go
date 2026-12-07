@@ -122,9 +122,20 @@ func New(logger *slog.Logger, config *config.Config) (app.App, error) {
 		return nil, errors.Join(errors.New("failed to load Europe/Moscow"), err)
 	}
 
+	rem := reminder.New(rwObs, st, func(ctx context.Context, id int64, k reminder.Kind, exp time.Time, sub string) (string, *models.InlineKeyboardMarkup) {
+		return routes.ReminderMessage(content.ForUser(ctx, id), cnt, string(k), exp, sub)
+	}, rdb, func(ctx context.Context) (time.Duration, time.Duration) {
+		s := cnt.Settings(ctx)
+		return time.Duration(s.ReminderWeekDays) * 24 * time.Hour, time.Duration(s.ReminderDayHours) * time.Hour
+	}, nil)
 	ow := outbox.New(st, b, cnt.Render, func(ctx context.Context, id int64, key string, expireAt time.Time, days, devices int) (string, *models.InlineKeyboardMarkup) {
 		return routes.PaymentNotice(ctx, cnt, rwObs, id, key, expireAt, days, devices)
 	})
+	ow.Dropped = func(ctx context.Context, it model.OutboxItem) {
+		if it.EventType == "reminder" {
+			rem.Release(ctx, it.ChatID)
+		}
+	}
 	ow.Gift = giftNotice(b, cnt, rwObs)
 	outboxDone := make(chan struct{})
 	bcDone := make(chan struct{})
@@ -142,13 +153,6 @@ func New(logger *slog.Logger, config *config.Config) (app.App, error) {
 	})); err != nil {
 		return nil, errors.Join(errors.New("failed to register outbox gauge"), err)
 	}
-
-	rem := reminder.New(rwObs, st, func(ctx context.Context, id int64, k reminder.Kind, exp time.Time, sub string) (string, *models.InlineKeyboardMarkup) {
-		return routes.ReminderMessage(content.ForUser(ctx, id), cnt, string(k), exp, sub)
-	}, rdb, func(ctx context.Context) (time.Duration, time.Duration) {
-		s := cnt.Settings(ctx)
-		return time.Duration(s.ReminderWeekDays) * 24 * time.Hour, time.Duration(s.ReminderDayHours) * time.Hour
-	}, nil)
 	cl := cronLogger(logger)
 	c := cron.New(
 		cron.WithLocation(loc),

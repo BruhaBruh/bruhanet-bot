@@ -273,3 +273,38 @@ func TestReminderMetric(t *testing.T) {
 		t.Fatalf("delta = %v, want 1", got)
 	}
 }
+
+// Release снимает ключи юзера: после дропа в outbox следующий проход ставит напоминание заново. Чужие ключи не трогаются,
+// включая id с общим префиксом (42 и 4200).
+func TestReleaseAllowsRetry(t *testing.T) {
+	e := newEnv(t)
+	exp := now.Add(3 * 24 * time.Hour)
+	e.rw.AddUser(userID, exp)
+	e.rw.AddUser(4200, exp)
+	e.r.Run(t.Context())
+	if len(e.n.calls) != 2 {
+		t.Fatalf("calls = %d, want 2", len(e.n.calls))
+	}
+
+	e.r.Release(t.Context(), userID)
+	if e.mr.Exists(fmt.Sprintf("notify:%d:%d:week", userID, exp.Unix())) {
+		t.Fatal("key of the released user must be gone")
+	}
+	if !e.mr.Exists(fmt.Sprintf("notify:4200:%d:week", exp.Unix())) {
+		t.Fatal("key of another user must stay")
+	}
+
+	e.r.Run(t.Context())
+	if len(e.n.forID(userID)) != 2 || len(e.n.forID(4200)) != 1 {
+		t.Fatalf("calls: user=%d other=%d", len(e.n.forID(userID)), len(e.n.forID(4200)))
+	}
+}
+
+// Release без ключей — не ошибка.
+func TestReleaseWithoutKeys(t *testing.T) {
+	e := newEnv(t)
+	e.r.Release(t.Context(), userID)
+	if len(e.n.calls) != 0 {
+		t.Fatalf("calls = %d, want 0", len(e.n.calls))
+	}
+}

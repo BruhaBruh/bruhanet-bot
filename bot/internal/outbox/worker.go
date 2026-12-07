@@ -62,6 +62,10 @@ type Worker struct {
 	notice Notice
 	// Gift — сборка уведомлений о подарках; nil — они уходят как обычные TextKey через notice.
 	Gift GiftNotice
+	// Dropped вызывается после того, как строка исчерпала maxAttempts на временных сбоях (сеть, 5xx) и удалена из
+	// очереди; nil — ничего не делать. Не вызывается для 403/400 (получатель недоступен насовсем).
+	// Нужен, например, чтобы снять дедуп-ключ напоминания и дать ему уйти на следующем проходе.
+	Dropped func(ctx context.Context, it model.OutboxItem)
 
 	interval, idle time.Duration
 	backoff        func(attempt int) time.Duration
@@ -109,6 +113,9 @@ func (w *Worker) process(ctx context.Context, it model.OutboxItem) bool {
 		switch {
 		case err == nil:
 			observability.OutboxMessages.WithLabelValues(it.EventType, "sent").Inc()
+			if it.EventType != "broadcast" { // рассылка — тысячи строк, их считает метрика
+				stlog.Info(ctx, "outbox message sent", "event_type", it.EventType, "chat_id", it.ChatID)
+			}
 			return w.remove(ctx, it, true)
 		case errors.Is(err, errPhotoMissing):
 			stlog.Error(ctx, "outbox photo is missing, message not delivered", "event_type", it.EventType, "photo_id", it.PhotoID, "chat_id", it.ChatID)
@@ -121,7 +128,7 @@ func (w *Worker) process(ctx context.Context, it model.OutboxItem) bool {
 					stlog.Error(ctx, "failed to mark bot blocked", "error", merr)
 				}
 			}
-			stlog.Warn(ctx, "outbox message rejected", "event_type", it.EventType, "error", err)
+			stlog.Warn(ctx, "outbox message rejected", "event_type", it.EventType, "chat_id", it.ChatID, "error", err)
 			if isGiftLink(it) { // ссылка потеряна для покупателя: код виден в списке подарков админки
 				stlog.Error(ctx, "gift link not delivered", "gift_code", it.GiftCode, "chat_id", it.ChatID, "error", err)
 			}
@@ -143,12 +150,17 @@ func (w *Worker) process(ctx context.Context, it model.OutboxItem) bool {
 				stlog.Error(ctx, "gift link still not delivered", "gift_code", it.GiftCode, "chat_id", it.ChatID, "attempts", n, "error", err)
 			}
 		} else if n >= maxAttempts {
-			stlog.Error(ctx, "outbox message dropped", "event_type", it.EventType, "attempts", n, "error", err)
+			stlog.Error(ctx, "outbox message dropped", "event_type", it.EventType, "chat_id", it.ChatID, "attempts", n, "error", err)
 			observability.OutboxMessages.WithLabelValues(it.EventType, "dropped").Inc()
-			return w.remove(ctx, it, false)
+			removed := w.remove(ctx, it, false)
+			// Хук только после удаления строки: иначе при сбое БД строка уйдёт повторно и параллельно встанет новая.
+			if removed && w.Dropped != nil {
+				w.Dropped(context.WithoutCancel(ctx), it)
+			}
+			return removed
 		}
 		// ponytail: head-of-line — один чат с 5xx держит очередь ~5 мин до дропа; упрёмся — слать по чатам независимо.
-		stlog.Warn(ctx, "outbox send failed", "event_type", it.EventType, "attempt", n, "error", err)
+		stlog.Warn(ctx, "outbox send failed", "event_type", it.EventType, "chat_id", it.ChatID, "attempt", n, "error", err)
 		observability.OutboxMessages.WithLabelValues(it.EventType, "retry").Inc()
 		sleep(ctx, w.backoff(n))
 		return false
